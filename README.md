@@ -12,7 +12,27 @@ implementing the same `login` / `send` / `inbox` interface in `get_api()`.
 - `sms_send(phone, message)` — send an SMS (long messages split into concatenated UCS-2 parts)
 - `sms_inbox(limit)` — read-only list of recent messages (from / body / time)
 
-## Run
+## Docker
+
+Images are built on every push to `main`, on `v*.*.*` tags (GitHub Releases) and
+weekly, and published to both registries:
+
+```sh
+docker pull ghcr.io/lazzurs/zte-sms-mcp:latest      # or :v0.1.0, :0.1, :0
+docker pull docker.io/lazzurs/zte-sms-mcp:latest
+```
+
+Run:
+
+```sh
+docker run -p 8000:8000 \
+  -e SMS_MODEM_BASE=http://192.168.8.1 \
+  -e SMS_MODEM_USER=user \
+  -e SMS_MODEM_PASS='...' \
+  ghcr.io/lazzurs/zte-sms-mcp:latest
+```
+
+## Run from source
 
 ```sh
 docker build -t zte-sms-mcp .
@@ -44,3 +64,7 @@ Notes (verified against the modem's own web UI):
   confirmed via `cmd=sms_cmd_status_info&sms_cmd=4` (`"3"` = sent);
 - the web login locks after 5 failed attempts; keep `SMS_MODEM_PASS` in `.env`,
   never commit it.
+
+## License
+
+GPL-3.0 — see [LICENSE](LICENSE).
