@@ -17,7 +17,8 @@ Verified against the MC7010 web UI (js/service.js + js/util.js):
              &ID=-1&encode_type=<GSM7_default|UNICODE>   -> {"result":"success"}
   status: GET  /goform/goform_get_cmd_process?isTest=false&cmd=sms_cmd_status_info&sms_cmd=4
              -> {"sms_cmd_status_result":"3"} = sent, "2" = failed
-  list:   GET  /goform/goform_get_cmd_process?isTest=false&cmd=sms_data_total
+  list:   GET  /goform/goform_get_cmd_process?isTest=false&cmd=sms_data_total&page=0&data_per_page=500&mem_store=1&tags=10&order_by=order%20by%20id%20desc
+           (fields: number/content are UTF-16BE hex; date is yy,mm,dd,HH,MM,SS,tz; tag 0/1=received)
 The login sets a session cookie, kept in a requests.Session.
 
 Run:  python sms_modem_mcp.py
@@ -100,6 +101,26 @@ def _utf16be_hex(text: str) -> str:
 
 def _sha256_upper(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest().upper()
+
+
+def _decode_hex(s: str) -> str:
+    """Modem returns number/content as UTF-16BE hex (UCS-2)."""
+    s = s or ""
+    if re.fullmatch(r"[0-9A-Fa-f]+", s) and len(s) % 4 == 0:
+        try:
+            return bytes.fromhex(s).decode("utf-16-be").replace("\x00", "")
+        except Exception:
+            return s
+    return s
+
+
+def _parse_date(s: str) -> str:
+    """Modem date format 'yy,mm,dd,HH,MM,SS,±tz' -> '20yy-mm-dd HH:MM:SS±tz'."""
+    parts = (s or "").split(",")
+    if len(parts) >= 6:
+        tz = ",".join(parts[6:])
+        return f"20{parts[0]}-{parts[1]}-{parts[2]} {parts[3]}:{parts[4]}:{parts[5]}" + (f" {tz}" if tz else "")
+    return s
 
 
 def _sms_time(now: datetime) -> str:
@@ -190,9 +211,10 @@ class ZteGoformClient:
         raise RuntimeError(f"modem login failed after {retries} attempts: {last}")
 
     def _ensure_login(self):
+        # NB: cmd=logined does not exist on this firmware; loginfo is the session check
         r = self.s.get(f"{BASE}/goform/goform_get_cmd_process",
-                       params={"isTest": "false", "cmd": "logined"}, timeout=10)
-        if '"logined":"1"' not in r.text:
+                       params={"isTest": "false", "cmd": "loginfo", "multi_data": "1"}, timeout=10)
+        if '"loginfo":"ok"' not in r.text:
             self._login()
 
     def _with_reconnect(self, fn, *args, **kwargs):
@@ -264,11 +286,14 @@ class ZteGoformClient:
         return self._with_reconnect(self._inbox, limit)
 
     def _inbox(self, limit: int) -> list:
+        # Exact query the modem's own web UI uses (js/service.js getSMSMessages).
+        # mem_store=1 (device), tags=10 (all), order_by must be the literal
+        # "order by id desc"; never add multi_data=1 to this cmd.
         self._ensure_login()
         r = self.s.get(f"{BASE}/goform/goform_get_cmd_process",
-                       params={"isTest": "false", "cmd": "sms_data_total",
-                               "page": "0", "data_per_page": str(max(1, min(limit, 100))),
-                               "order_by": "time"},
+                       params={"isTest": "false", "cmd": "sms_data_total", "page": "0",
+                               "data_per_page": "500", "mem_store": "1", "tags": "10",
+                               "order_by": "order by id desc"},
                        timeout=15)
         r.raise_for_status()
         try:
@@ -276,14 +301,18 @@ class ZteGoformClient:
         except Exception:
             return [{"raw": r.text[:500]}]
         out = []
-        for m in msgs[:limit]:
-            body = m.get("content") or ""
-            if re.fullmatch(r"[0-9A-Fa-f]+", body or "") and len(body) % 4 == 0:
-                try:
-                    body = bytes.fromhex(body).decode("utf-16-be")
-                except Exception:
-                    pass
-            out.append({"from": m.get("number", ""), "body": body, "time": m.get("time", "")})
+        for m in msgs:
+            if str(m.get("tag")) not in ("0", "1"):  # 0=received/read, 1=received/unread
+                continue
+            out.append({
+                "id": m.get("id", ""),
+                "from": _decode_hex(m.get("number", "")),
+                "body": _decode_hex(m.get("content", "")),
+                "date": _parse_date(m.get("date", "")),
+                "unread": str(m.get("tag")) == "1",
+            })
+            if len(out) >= limit:
+                break
         return out
 
 

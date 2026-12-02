@@ -83,6 +83,11 @@ Notes (verified against the modem's own web UI):
 - the LOGIN goform requires the `username` field — without it the modem drops the
   request (seen as HTTP 502 through a proxy);
 - password is `SHA256_UPPER(SHA256_UPPER(password) + LD_salt)` (web UI mode 2);
+- inbox listing must use the web UI's exact query
+  `cmd=sms_data_total&page=0&data_per_page=500&mem_store=1&tags=10&order_by=order%20by%20id%20desc`
+  (GET, `Referer` header, session cookie; `number`/`content` are UTF-16BE hex,
+  `tag` 0/1 = received; session check is `cmd=loginfo&multi_data=1` -> `ok`;
+  `cmd=logined` does not exist on this firmware);
 - every POST goform except LOGIN needs the `AD` token
   (`md5(md5(wa_inner_version+cr_version)+RD)`, see `_ad()`) — without it SEND_SMS
   returns `{"result":"failure"}` and silently does not send; delivery is then
