@@ -24,7 +24,6 @@ concurrency:
 
 env:
   GHCR_IMAGE: ghcr.io/lazzurs/zte-sms-mcp
-  DOCKERHUB_IMAGE: docker.io/lazzurs/zte-sms-mcp
 
 jobs:
   build:
@@ -73,41 +72,5 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta-ghcr.outputs.tags }}
           labels: ${{ steps.meta-ghcr.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # Docker Hub comes second so a missing DOCKERHUB_* secret never blocks GHCR.
-      # Add repo secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN to enable Hub publishing.
-      - name: Log in to Docker Hub
-        if: ${{ github.event_name != 'pull_request' }}
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Docker metadata (Docker Hub)
-        id: meta-hub
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.DOCKERHUB_IMAGE }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
-            type=sha
-          labels: |
-            org.opencontainers.image.title=zte-sms-mcp
-            org.opencontainers.image.description=MCP server that sends/reads SMS via ZTE CPEs on the LAN (goform web API, verified on the MC7010)
-            org.opencontainers.image.licenses=GPL-3.0-only
-
-      - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta-hub.outputs.tags }}
-          labels: ${{ steps.meta-hub.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

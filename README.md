@@ -15,11 +15,10 @@ implementing the same `login` / `send` / `inbox` interface in `get_api()`.
 ## Docker
 
 Images are built on every push to `main`, on `v*.*.*` tags (GitHub Releases) and
-weekly, and published to both registries:
+weekly, and published to GHCR:
 
 ```sh
 docker pull ghcr.io/lazzurs/zte-sms-mcp:latest      # or :v0.1.0, :0.1, :0
-docker pull docker.io/lazzurs/zte-sms-mcp:latest
 ```
 
 Run:
