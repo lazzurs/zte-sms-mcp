@@ -17,13 +17,14 @@ Verified against the MC7010 web UI (js/service.js + js/util.js):
              &ID=-1&encode_type=<GSM7_default|UNICODE>   -> {"result":"success"}
   status: GET  /goform/goform_get_cmd_process?isTest=false&cmd=sms_cmd_status_info&sms_cmd=4
              -> {"sms_cmd_status_result":"3"} = sent, "2" = failed
-  list:   GET  /goform/goform_get_cmd_process?isTest=false&cmd=sms_data_total
+  list:   GET  /goform/goform_get_cmd_process?isTest=false&cmd=sms_data_total&page=0&data_per_page=500&mem_store=1&tags=10&order_by=order%20by%20id%20desc
+           (fields: number/content are UTF-16BE hex; date is yy,mm,dd,HH,MM,SS,tz; tag 0/1=received)
 The login sets a session cookie, kept in a requests.Session.
 
 Run:  python sms_modem_mcp.py
 Env:
   SMS_MODEM_TYPE   zte                 (modem family; only "zte" supported so far)
-  SMS_MODEM_BASE   http://192.168.8.1   (modem LAN address, e.g. ZTE default)
+  SMS_MODEM_BASE   http://192.168.8.1   (modem LAN address or hostname, e.g. http://mc7010.lan)
   SMS_MODEM_USER   user
   SMS_MODEM_PASS   <web UI password>
   SMS_MCP_HOST     0.0.0.0
@@ -35,8 +36,10 @@ Ringmaster entry (private compose network):
   url  = "http://zte-sms-mcp:8000/mcp"
 """
 import hashlib
+import logging
 import os
 import re
+import socket
 import threading
 import time
 from datetime import datetime
@@ -50,6 +53,9 @@ HOST = os.getenv("SMS_MCP_HOST", "0.0.0.0")
 PORT = int(os.getenv("SMS_MCP_PORT", "8000"))
 
 mcp = FastMCP("zte-sms", host=HOST, port=PORT)
+
+log = logging.getLogger("zte-sms-mcp")
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
 PHONE_RE = re.compile(r"^\+?[0-9]{5,20}$")
 # GSM 03.38 default alphabet (+ extension table chars are still fine in a single SMS)
@@ -97,6 +103,26 @@ def _sha256_upper(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest().upper()
 
 
+def _decode_hex(s: str) -> str:
+    """Modem returns number/content as UTF-16BE hex (UCS-2)."""
+    s = s or ""
+    if re.fullmatch(r"[0-9A-Fa-f]+", s) and len(s) % 4 == 0:
+        try:
+            return bytes.fromhex(s).decode("utf-16-be").replace("\x00", "")
+        except Exception:
+            return s
+    return s
+
+
+def _parse_date(s: str) -> str:
+    """Modem date format 'yy,mm,dd,HH,MM,SS,±tz' -> '20yy-mm-dd HH:MM:SS±tz'."""
+    parts = (s or "").split(",")
+    if len(parts) >= 6:
+        tz = ",".join(parts[6:])
+        return f"20{parts[0]}-{parts[1]}-{parts[2]} {parts[3]}:{parts[4]}:{parts[5]}" + (f" {tz}" if tz else "")
+    return s
+
+
 def _sms_time(now: datetime) -> str:
     """Web UI getCurrentTimeString(): yy;MM;dd;HH;mm;ss;<tz> where tz uses JS
     getTimezoneOffset() semantics: positive offsets get '+', zero is plain '0'."""
@@ -108,10 +134,19 @@ def _sms_time(now: datetime) -> str:
 
 class ZteGoformClient:
     def __init__(self):
+        self._reset_session()
+        self._login()
+
+    def _reset_session(self):
+        """Fresh session (new connection -> fresh DNS resolution, so a hostname
+        in SMS_MODEM_BASE picks up IP changes automatically)."""
         import requests
         self.s = requests.Session()
         self.s.headers.update({"Referer": f"{BASE}/index.html", "Origin": BASE})
-        self._login()
+
+    @staticmethod
+    def _host() -> str:
+        return re.sub(r"^https?://", "", BASE).split(":")[0].split("/")[0]
 
     def _get_salt(self) -> str:
         r = self.s.get(f"{BASE}/goform/goform_get_cmd_process",
@@ -137,6 +172,10 @@ class ZteGoformClient:
         return hashlib.md5((inner + RD).encode()).hexdigest()
 
     def _login(self, retries: int = 3, backoff: float = 20.0):
+        try:
+            log.info("modem %s resolves to %s", BASE, socket.gethostbyname(self._host()))
+        except Exception as e:
+            log.warning("cannot resolve modem host %s: %s", self._host(), e)
         last = ""
         for _ in range(retries):
             salt = self._get_salt()
@@ -172,12 +211,28 @@ class ZteGoformClient:
         raise RuntimeError(f"modem login failed after {retries} attempts: {last}")
 
     def _ensure_login(self):
+        # NB: cmd=logined does not exist on this firmware; loginfo is the session check
         r = self.s.get(f"{BASE}/goform/goform_get_cmd_process",
-                       params={"isTest": "false", "cmd": "logined"}, timeout=10)
-        if '"logined":"1"' not in r.text:
+                       params={"isTest": "false", "cmd": "loginfo", "multi_data": "1"}, timeout=10)
+        if '"loginfo":"ok"' not in r.text:
             self._login()
 
+    def _with_reconnect(self, fn, *args, **kwargs):
+        """On a connection error (modem rebooted / IP changed), drop the session,
+        re-login (fresh DNS resolution) and retry once."""
+        import requests
+        try:
+            return fn(*args, **kwargs)
+        except requests.exceptions.ConnectionError as e:
+            log.warning("connection to modem failed (%s); reconnecting", e)
+            self._reset_session()
+            self._login()
+            return fn(*args, **kwargs)
+
     def send(self, phone: str, message: str) -> int:
+        return self._with_reconnect(self._send, phone, message)
+
+    def _send(self, phone: str, message: str) -> int:
         """Send SMS. SEND_SMS requires the ACCESSIBLE_ID (AD) token; without it the
         modem answers {"result":"failure"} and does not send. We require
         {"result":"success"} and then confirm via the sms_cmd_status_info poll."""
@@ -217,6 +272,9 @@ class ZteGoformClient:
         return "unknown (still sending)"
 
     def send_status(self) -> str:
+        return self._with_reconnect(self._send_status)
+
+    def _send_status(self) -> str:
         self._ensure_login()
         r = self.s.get(f"{BASE}/goform/goform_get_cmd_process",
                        params={"isTest": "false", "cmd": "sms_cmd_status_info", "sms_cmd": "4"},
@@ -225,11 +283,17 @@ class ZteGoformClient:
         return {"1": "sending", "2": "failed", "3": "sent"}.get(m.group(1) if m else "", r.text[:120])
 
     def inbox(self, limit: int) -> list:
+        return self._with_reconnect(self._inbox, limit)
+
+    def _inbox(self, limit: int) -> list:
+        # Exact query the modem's own web UI uses (js/service.js getSMSMessages).
+        # mem_store=1 (device), tags=10 (all), order_by must be the literal
+        # "order by id desc"; never add multi_data=1 to this cmd.
         self._ensure_login()
         r = self.s.get(f"{BASE}/goform/goform_get_cmd_process",
-                       params={"isTest": "false", "cmd": "sms_data_total",
-                               "page": "0", "data_per_page": str(max(1, min(limit, 100))),
-                               "order_by": "time"},
+                       params={"isTest": "false", "cmd": "sms_data_total", "page": "0",
+                               "data_per_page": "500", "mem_store": "1", "tags": "10",
+                               "order_by": "order by id desc"},
                        timeout=15)
         r.raise_for_status()
         try:
@@ -237,14 +301,18 @@ class ZteGoformClient:
         except Exception:
             return [{"raw": r.text[:500]}]
         out = []
-        for m in msgs[:limit]:
-            body = m.get("content") or ""
-            if re.fullmatch(r"[0-9A-Fa-f]+", body or "") and len(body) % 4 == 0:
-                try:
-                    body = bytes.fromhex(body).decode("utf-16-be")
-                except Exception:
-                    pass
-            out.append({"from": m.get("number", ""), "body": body, "time": m.get("time", "")})
+        for m in msgs:
+            if str(m.get("tag")) not in ("0", "1"):  # 0=received/read, 1=received/unread
+                continue
+            out.append({
+                "id": m.get("id", ""),
+                "from": _decode_hex(m.get("number", "")),
+                "body": _decode_hex(m.get("content", "")),
+                "date": _parse_date(m.get("date", "")),
+                "unread": str(m.get("tag")) == "1",
+            })
+            if len(out) >= limit:
+                break
         return out
 
 
